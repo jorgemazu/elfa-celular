@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elfa · Licencias (admin)</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #12141a; color: #e0e0e0; margin: 0; padding: 16px; }
+  h1 { color: #ffe082; font-size: 1.3rem; margin: 0 0 8px; }
+  .card { background: #1c1f27; border-radius: 10px; padding: 12px 14px; margin: 12px 0; }
+  button, select, input { font: inherit; border-radius: 6px; border: 1px solid #37474f; background: #263238; color: #e0e0e0; padding: 6px 10px; }
+  button { cursor: pointer; } button:hover { background: #37474f; } button.warn { border-color: #8d6e63; } button.bad { border-color: #c62828; }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid #263238; vertical-align: top; }
+  th { color: #90a4ae; font-weight: 600; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: .95rem; }
+  .ok { color: #81c784; } .free { color: #4fc3f7; } .exp { color: #ffb74d; } .rev { color: #e57373; } .muted { color: #90a4ae; }
+  #msg { min-height: 1.2em; } .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<h1>Elfa Buffer · Licencias</h1>
+<div class="card">
+  <div class="row">
+    <button id="login">Entrar con Google</button>
+    <button id="logout" hidden>Salir</button>
+    <span id="who" class="muted">Sin sesión</span>
+  </div>
+  <div id="msg" class="muted"></div>
+</div>
+
+<div class="card" id="gen" hidden>
+  <div class="row">
+    <label>Duración <select id="days"><option value="30">30 días</option><option value="90">90 días</option><option value="365">1 año</option></select></label>
+    <label>Cantidad <input id="count" type="number" min="1" max="20" value="1" style="width:4.5em"></label>
+    <label>Nota <input id="note" maxlength="80" placeholder="cliente / equipo (opcional)"></label>
+    <button id="make">Generar seriales</button>
+  </div>
+  <div id="made" class="muted" style="margin-top:8px"></div>
+</div>
+
+<div class="card" id="list" hidden>
+  <div class="row" style="justify-content:space-between">
+    <strong>Seriales</strong>
+    <label class="muted"><input type="checkbox" id="showAll" checked> mostrar vencidos y anulados</label>
+  </div>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Serial</th><th>Duración</th><th>Estado</th><th>1ª activación</th><th>Vence</th><th>Quedan</th><th>Nota</th><th></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  </div>
+</div>
+
+<script type="module">
+// Config web de Firebase (app web "elfa-admin" del proyecto elfa-licencias): es PÚBLICA por diseño; la seguridad la dan las reglas (firebase/firestore.rules).
+const firebaseConfig = {
+  apiKey: "AIzaSyCFF5vGBk3wZyKAXT5mUSqidLljEBmGClM",
+  authDomain: "elfa-licencias.firebaseapp.com",
+  projectId: "elfa-licencias",
+  storageBucket: "elfa-licencias.firebasestorage.app",
+  messagingSenderId: "245444384085",
+  appId: "1:245444384085:web:caedff204413fb6e7c0bdc"
+};
+const ADMIN = "mazu.jorge@gmail.com";
+const COLL = "elfa_licencias";
+const ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ";   // igual que la app (sin 0/O, 1/I/L, U)
+const DAY = 86400000;
+
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import { getFirestore, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, query, orderBy, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const $ = (id) => document.getElementById(id);
+const msg = (t, cls = "muted") => { $("msg").className = cls; $("msg").textContent = t; };
+let unsub = null, docs = [];
+
+function serial() {
+  const out = []; const buf = new Uint8Array(1);
+  while (out.length < 16) { crypto.getRandomValues(buf); if (buf[0] < 240) out.push(ALPHABET[buf[0] % 30]); }   // 240 = 8*30: sin sesgo
+  return "ELFA-" + [0, 4, 8, 12].map(i => out.slice(i, i + 4).join("")).join("-");
+}
+const fmt = (ms) => ms ? new Date(ms).toLocaleString("es-CL", { dateStyle: "short", timeStyle: "short" }) : "—";
+function state(d) {
+  const act = d.activatedAt ? d.activatedAt.toMillis() : null;
+  const exp = act ? act + d.days * DAY : null;
+  const now = Date.now();
+  if (d.revoked) return { t: "Anulado", c: "rev", exp, act, left: null, dead: true };
+  if (exp && now >= exp) return { t: "Vencido", c: "exp", exp, act, left: 0, dead: true };
+  const left = exp ? Math.ceil((exp - now) / DAY) : d.days;
+  if (!d.deviceId) return { t: act ? "Liberado (libre)" : "Sin activar", c: "free", exp, act, left };
+  return { t: "Activo · equipo " + d.deviceId.slice(0, 8), c: "ok", exp, act, left };
+}
+function render() {
+  const all = $("showAll").checked; const tb = $("rows"); tb.innerHTML = "";
+  for (const { id, d } of docs) {
+    const s = state(d); if (!all && s.dead) continue;
+    const tr = document.createElement("tr");
+    const cell = (h) => { const td = document.createElement("td"); if (h instanceof Node) td.append(h); else td.textContent = h; tr.append(td); return td; };
+    const code = document.createElement("code"); code.textContent = id; cell(code);
+    cell(d.days === 365 ? "1 año" : d.days + " días");
+    const st = cell(s.t); st.className = s.c;
+    cell(fmt(s.act)); cell(fmt(s.exp)); cell(s.left == null ? "—" : s.left + " d"); cell(d.note || "");
+    const acts = document.createElement("div"); acts.className = "row";
+    const b = (t, cls, f) => { const x = document.createElement("button"); x.textContent = t; if (cls) x.className = cls; x.onclick = f; acts.append(x); };
+    b("Copiar", "", () => navigator.clipboard.writeText(id).then(() => msg("Copiado " + id)));
+    if (d.deviceId) b("Liberar", "warn", () => act("liberar", id, () => updateDoc(doc(db, COLL, id), { deviceId: "", boundAt: null })));
+    b(d.revoked ? "Reactivar" : "Anular", "warn", () => act(d.revoked ? "reactivar" : "anular", id, () => updateDoc(doc(db, COLL, id), { revoked: !d.revoked })));
+    b("Borrar", "bad", () => act("BORRAR", id, () => deleteDoc(doc(db, COLL, id))));
+    cell(acts); tb.append(tr);
+  }
+}
+async function act(what, id, f) {
+  if (!confirm(`¿Seguro que quieres ${what} ${id}?`)) return;
+  try { await f(); msg(`Listo: ${what} ${id}`, "ok"); } catch (e) { msg(`No pude ${what} ${id}: ${e.code || e.message}`, "rev"); }
+}
+$("showAll").onchange = render;
+$("login").onclick = async () => {
+  const p = new GoogleAuthProvider(); p.setCustomParameters({ prompt: "select_account" });
+  try { await signInWithPopup(auth, p); } catch (e) {
+    if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") return signInWithRedirect(auth, p);
+    msg("No pude entrar: " + (e.code || e.message), "rev");
+  }
+};
+$("logout").onclick = () => signOut(auth);
+$("make").onclick = async () => {
+  const days = parseInt($("days").value, 10); const n = Math.max(1, Math.min(20, parseInt($("count").value, 10) || 1));
+  const note = $("note").value.trim().slice(0, 80); const made = [];
+  for (let i = 0; i < n; i++) {
+    const id = serial(); const ref = doc(db, COLL, id);
+    try {
+      if ((await getDoc(ref)).exists()) { i--; continue; }   // choque (prácticamente imposible): otro serial
+      const data = { days, deviceId: "", activatedAt: null, boundAt: null, revoked: false, createdAt: serverTimestamp() };
+      if (note) data.note = note;
+      await setDoc(ref, data); made.push(id);
+    } catch (e) { msg("No pude crear el serial: " + (e.code || e.message), "rev"); break; }
+  }
+  if (made.length) { $("made").textContent = "Nuevos (" + (days === 365 ? "1 año" : days + " días") + "): " + made.join("  "); msg(made.length + " serial(es) creados", "ok"); }
+};
+onAuthStateChanged(auth, (u) => {
+  if (unsub) { unsub(); unsub = null; }
+  $("login").hidden = !!u; $("logout").hidden = !u;
+  $("who").textContent = u ? `${u.email} · uid ${u.uid}` : "Sin sesión";
+  const admin = !!u && u.email === ADMIN && u.emailVerified;
+  $("gen").hidden = !admin; $("list").hidden = !admin;
+  if (u && !admin) { msg("Esta cuenta no es la de administración (" + ADMIN + ").", "rev"); return; }
+  if (!admin) { msg("Entra con la cuenta de Jorge para administrar."); return; }
+  msg("Conectado.", "ok");
+  unsub = onSnapshot(query(collection(db, COLL), orderBy("createdAt", "desc")),
+    (snap) => { docs = snap.docs.map(x => ({ id: x.id, d: x.data({ serverTimestamps: "estimate" }) })); render(); },
+    (e) => msg("No pude leer los seriales: " + (e.code || e.message) + " (¿reglas publicadas?)", "rev"));
+});
+setInterval(render, 60000);
+</script>
+</body>
+</html>
